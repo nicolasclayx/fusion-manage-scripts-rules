@@ -1,7 +1,7 @@
 /** ****************************************************************************
     Copyright © 2024, D3 Technologies Inc.  All rights reserved.
       
-    Script Name:                Change Requests WF Conditions
+    Script Name:                Change Requests WF Conditions v1.js
     Script type:                Conditions
     Original Code By/Company:   Autodesk
     Creation Date:              11/05/2026

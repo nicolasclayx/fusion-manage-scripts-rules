@@ -1,7 +1,8 @@
 /** ****************************************************************************
     Copyright © 2026, FTI Technologies Inc.  All rights reserved.
 
-    Script Name:                Change Requests WF Validations.js
+    Script Name:                Change Requests WF Validations v1.js
+    .js
     Script type:                Validation
     Original Code By/Company:   FTI
     Creation Date:              11/03/2026

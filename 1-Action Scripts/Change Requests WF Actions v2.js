@@ -1,7 +1,7 @@
 /** ****************************************************************************
     Copyright © 2026, FTI Technologies Inc. All rights reserved.
 
-    Script Name:                Change Requests WF Actions.js
+    Script Name:                Change Requests WF Actions v2.js
     Script type:                Action
     Original Code By/Company:   FTI
     Creation Date:              10/02/2026
@@ -13,35 +13,59 @@
                 ...             (see prior versions)
                 11/07/2026      NM 1.10 - Auto-assign COORDINATOR; seed CHANGE_TEMPLATE/target dates for CO onCreate
                 11/07/2026      NM 2.00 - Rewrite:
-                                  * Current user resolved via getUserName()/userID (the 'user' variable
+- Current user resolved via getUserName()/userID (the 'user' variable
                                     is not defined, which silently broke approvals and coordinator)
-                                  * Approvers handled with add()/remove() like the library
-                                  * initCO(): requires CHANGE_TEMPLATE, tries template as dmsID/descriptor/item,
+- Approvers handled with add()/remove() like the library
+- initCO(): requires CHANGE_TEMPLATE, tries template as dmsID/descriptor/item,
                                     NO bare createItem fallback, per-field try/catch with logging,
                                     THROWS if the CO cannot be created (transition no longer succeeds
                                     without a CO)
-                                  * INITIATE_CO requires an approved CR (toggle: REQUIRE_APPROVAL_FOR_CO)
+- INITIATE_CO requires an approved CR (toggle: REQUIRE_APPROVAL_FOR_CO)
                 11/11/2026      NM 2.01 - Fix RETURN_TO_CR_REVIEW:
                                   "InvalidFieldValueException: Can only set Parts from Parts, DMS IDs, or
                                   Descriptors" was caused by item.CHANGE_ORDER = [] (item-link fields reject
                                   arrays). Added clearLinkField()/clearListField() and used them in
                                   reset(), REJECT_RETURN and returnFromCO().
+                12/04/2026      NM 2.02 - Added TECHNICAL_REVIEW_APPROVE case to populate Approval Date,
+                                  Approved By, and Comments for EIC / Product Architect.
+                12/07/2026      NM 2.03 - Added approveTechnicalRole() and completeImpactRole() helpers for
+                                  EIC_APPROVE, PA_APPROVE, and COMPLETE_REVIEW_* transitions.
+        12/07/2026      NM 2.04 - Added per-role REOPEN_REVIEW_<ROLE> transitions.
+                        Refactor: transition dispatch moved to the end of the script
+                        (fixes var-hoisting errors), role transitions table-driven via
+                        IMPACT_REVIEW_ROWS, shared isAssignedTo(), cached current user,
+                        errors logged with the transition ID, unused functions removed.
 **************************************************************************** **/
+
+// ---------------------------------------------------------------------------
+// Step codes: drive the Progress chips and the Current Stage computed field.
+// Keep the numbers in step with those two formulas on the Change Requests workspace.
+// Gaps are deliberate: to add a stage, pick a number between two existing ones.
+// ---------------------------------------------------------------------------
+var STEP_CANCELLED    = 0;
+var STEP_SHELVED      = -1;
+var STEP_NEW          = 10;   // Create
+var STEP_TECH         = 20;   // Technical Review
+var STEP_REVIEW       = 30;   // Review & Impact Analysis
+var STEP_CCB          = 40;   // Change Control Board Review
+var STEP_CO           = 50;   // Change Order in progress
+var STEP_CO_COMPLETED = 60;   // Change Order completed
+var STEP_CR_COMPLETED = 70;   // Completed without a Change Order
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
-var CO_WORKSPACE_NAME       = "WS_CHANGE_ORDERS";
-var CO_WORKSPACE_ID         = 84;
+var CO_WORKSPACE_NAME = "WS_CHANGE_ORDERS";
+var CO_WORKSPACE_ID = 84;
 var REQUIRE_APPROVAL_FOR_CO = true;    // INITIATE_CO only allowed when RESULT = Approved and no approvers remain
-var DEFAULT_CO_WINDOW_DAYS  = 30;      // Target release = today + N days when CR has no dates
+var DEFAULT_CO_WINDOW_DAYS = 30;      // Target release = today + N days when CR has no dates
 
 // Field IDs on the Change Approval Template ("CR Coordinator" / "CR Approvers").
 // VERIFY these in Workspace Settings > Change Approval Templates > Item details tab.
 // The first ID that exists is used; what was found (or not) is written to the script log.
 var TEMPLATE_COORDINATOR_FIELDS = ["CR_COORDINATOR", "COORDINATOR"];
-var TEMPLATE_APPROVERS_FIELDS   = ["CR_APPROVERS", "REQUIRED_APPROVERS"];
-var CR_APPROVERS_FIELDS         = ["REQUIRED_APPROVERS", "CR_APPROVERS"];  // approver list on the Change Request
+var TEMPLATE_APPROVERS_FIELDS = ["CR_APPROVERS", "REQUIRED_APPROVERS"];
+var CR_APPROVERS_FIELDS = ["REQUIRED_APPROVERS", "CR_APPROVERS"];  // approver list on the Change Request
 
 // Plain text / picklist fields copied CR -> CO (each copy is individually guarded)
 var CO_FIELDS_TO_COPY = [
@@ -52,142 +76,24 @@ var CO_FIELDS_TO_COPY = [
     "SUPPLIER_INVOLVED", "CUSTOMER_IMPACTED", "CUSTOMER_APPROVAL_REQUIRED"
 ];
 
+var IMPACT_REVIEW_ROWS = [
+    { role: "Procurement", required: ["PROCUREMENT_REQUIRED"], reviewer: ["PROCUREMENT_REVIEWER"], completed: ["PROCUREMENT_REVIEWED_BY", "PROCUREMENT_REVIEW_COMPLETED"] },
+    { role: "Operations", required: ["OPERATIONS_REQUIRED"], reviewer: ["OPERATIONS_REVIEWER"], completed: ["OPERATIONS_REVIEWED_BY", "OPERATIONS_REVIEW_COMPLETED"] },
+    { role: "Materials", required: ["MATERIALS_REQUIRED"], reviewer: ["MATERIALS_REVIEWER"], completed: ["MATERIALS_REVIEWED_BY", "MATERIALS_REVIEW_COMPLETED"] },
+    { role: "Quality", required: ["QUALITY_REQUIRED"], reviewer: ["QUALITY_REVIEWER"], completed: ["QUALITY_REVIEWED_BY", "QUALITY_REVIEW_COMPLETED"] },
+    { role: "AS", required: ["AS_REQUIRED"], reviewer: ["AS_REVIEWER"], completed: ["AS_REVIEWED_BY", "AS_REVIEW_COMPLETED"] }
+];
+
 // Optional Change Management Library functions (null when the library is not imported)
 var LIB = {
-    saveCancellationDetails:   (typeof saveCancellationDetails   === 'function') ? saveCancellationDetails   : null,
-    cancelChangeTasks:         (typeof cancelChangeTasks         === 'function') ? cancelChangeTasks         : null,
+    saveCancellationDetails: (typeof saveCancellationDetails === 'function') ? saveCancellationDetails : null,
+    cancelChangeTasks: (typeof cancelChangeTasks === 'function') ? cancelChangeTasks : null,
     updateStockSuppliesOrders: (typeof updateStockSuppliesOrders === 'function') ? updateStockSuppliesOrders : null,
-    copyTaskTemplate:          (typeof copyTaskTemplate          === 'function') ? copyTaskTemplate          : null,
-    setAffectedItems:          (typeof setAffectedItems          === 'function') ? setAffectedItems          : null,
-    initiateChangeTasks:       (typeof initiateChangeTasks       === 'function') ? initiateChangeTasks       : null,
-    transitionPrecedingProcess:(typeof transitionPrecedingProcess=== 'function') ? transitionPrecedingProcess: null
+    copyTaskTemplate: (typeof copyTaskTemplate === 'function') ? copyTaskTemplate : null,
+    setAffectedItems: (typeof setAffectedItems === 'function') ? setAffectedItems : null,
+    initiateChangeTasks: (typeof initiateChangeTasks === 'function') ? initiateChangeTasks : null,
+    transitionPrecedingProcess: (typeof transitionPrecedingProcess === 'function') ? transitionPrecedingProcess : null
 };
-
-// ---------------------------------------------------------------------------
-// Transition handling
-// ---------------------------------------------------------------------------
-switch (customTransID) {
-
-    case 'START':
-        reset();
-        assignCoordinatorSafe();
-        item.STEP = 1;
-        break;
-
-    case 'CANCEL_1':
-    case 'CANCEL_2':
-    case 'CANCEL_3':
-        callIfDefined('saveCancellationDetails');
-        saveCancellationFallback();          // <-- NEW: fills Cancellation Details if the library did not
-        callIfDefined('cancelChangeTasks');
-        if (!item.CANCELLATION_DATE) saveDateSafe("CANCELLATION_DATE");
-        item.RESULT = "Cancelled";
-        item.STEP = 0;
-        break;
-        
-    case 'RETURN_FROM_REVIEW':      // Review & Impact Analysis -> Create
-        item.STEP = 1;
-        break;
-
-    case 'SHELVE':                  // Review & Impact Analysis -> Shelved
-        item.STEP = -1;
-        break;
-
-    case 'REEVALUATE':              // Shelved -> Review & Impact Analysis
-        item.STEP = 2;
-        item.RESULT = null;
-        break;
-
-    case 'UPDATE_AFFECTED_ITEMS_1':
-    case 'UPDATE_AFFECTED_ITEMS_2':
-        callIfDefined('updateStockSuppliesOrders');
-        break;
-
-    case 'COMPLETE_REVIEW':
-        completeReview();
-        break;
-
-    case 'SUBMIT_FOR_REVIEW':
-        syncFromTemplate(true);
-        assignCoordinatorSafe();
-        saveDateSafe("SUBMITTAL_DATE");
-        setKPIProblemReportSafe();
-        callIfDefined('copyTaskTemplate', ["Change Request"]);
-        callIfDefined('setAffectedItems');
-        item.STEP = 2;
-        break;
-
-    case 'REJECT_REQUEST':
-        saveDateSafe("REJECTION_DATE");
-        item.RESULT = "Rejected";
-        break;
-
-    case 'INITIATE_TASKS':
-    case 'UPDATE_TASKS':
-        callIfDefined('initiateChangeTasks', ["CHANGE_REQUEST"]);
-        break;
-
-    case 'INITIATE_CO_SKIP_CCB':
-        saveDateSafe("APPROVAL_DATE");
-        setKPISafe("CCB_REVIEW_SKIPPED", "Yes");
-        item.RESULT = "Approved";
-        initCO();
-        item.STEP = 4;
-        break;
-
-    case 'SUBMIT_TO_CCB':
-        submitToCCB();
-        break;
-
-    case 'APPROVE':
-        saveApprovalSafe("APPROVED_BY", "REMAINING_APPROVERS");
-        if (toList(item.REMAINING_APPROVERS).length === 0) {
-            saveDateSafe("APPROVAL_DATE");
-            try {
-                item.RESULT = "Approved";
-                println("APPROVE: RESULT is now '" + item.RESULT + "'");
-            } catch (eResult) {
-                println("Warning: could not set RESULT to 'Approved': " + eResult.message);
-            }
-        }
-        break;
-
-    // Coordinator-initiated CO creation after CCB approval
-    case 'INITIATE_CO':
-    case 'FINAL_APPROVAL':
-        if (REQUIRE_APPROVAL_FOR_CO) {
-            // Approval is judged from the approver lists (the real record), not from RESULT.
-            var remainingNow = toList(item.REMAINING_APPROVERS).length;
-            var approvedNow  = toList(item.APPROVED_BY).length;
-            if (remainingNow > 0 || approvedNow === 0 || item.RESULT === "Rejected" || item.RESULT === "Cancelled") {
-                throw new Error("Change Order cannot be initiated: the CCB approval is not complete (approved by: "
-                    + approvedNow + ", approvers remaining: " + remainingNow + ", result: " + item.RESULT + ").");
-            }
-        }
-        initCO();
-        item.STEP = 4;
-        break;
-
-    case 'REJECT_RETURN':
-        clearListField(item, "APPROVED_BY");
-        clearListField(item, "REMAINING_APPROVERS");
-        item.STEP = 2;
-        break;
-
-    case 'CO_COMPLETED':
-        saveDateSafe("COMPLETION_DATE");
-        if (item.PROBLEM_REPORT !== null && item.PROBLEM_REPORT !== undefined) {
-            callIfDefined('transitionPrecedingProcess',
-                ["PROBLEM_REPORT", "CR In Progress", "CR_COMPLETED", "Change Request completed"]);
-        }
-        item.STEP = 5;
-        break;
-
-    case 'RETURN_TO_CR_REVIEW':
-        returnFromCO();
-        item.STEP = 2;
-        break;
-}
 
 // ---------------------------------------------------------------------------
 // Workflow logic
@@ -195,14 +101,14 @@ switch (customTransID) {
 
 function reset() {
     if (item.grid && typeof item.grid.clear === 'function') {
-        try { item.grid.clear(); } catch (eGrid) {}
+        try { item.grid.clear(); } catch (eGrid) { }
     }
 
     var pr = item.PROBLEM_REPORT;
     if (pr !== null && pr !== undefined) {
         try {
             if (!pr.CHANGE_REQUEST || pr.CHANGE_REQUEST !== item) resetFieldSafe("PROBLEM_REPORT");
-        } catch (ePR) {}
+        } catch (ePR) { }
     }
 
     var toReset = [
@@ -214,26 +120,161 @@ function reset() {
     ];
     for (var i = 0; i < toReset.length; i++) resetFieldSafe(toReset[i]);
 
+    clearTechnicalReviewApprovals();
+    clearImpactReviews();
+
     var crApprField = crApproversField();
     if (crApprField) clearListField(item, crApprField);
     clearListField(item, "APPROVED_BY");
     clearListField(item, "REMAINING_APPROVERS");
 }
 
-function completeReview() {
+
+function completeImpactRole(reviewerId, reviewedById, completedFlagId, dateId) {
     var me = getCurrentUserName();
     if (!me) return;
 
-    for (var n = 1; n <= 6; n++) {
-        if (item['REQUIRED_' + n] === 'Yes' && sameUser(item['REVIEWER_' + n], me)) {
-            item['REVIEW_COMPLETED_' + n] = 'Yes';
+    if (!isAssignedTo(item[reviewerId], me)) return;
+
+    if (item[reviewedById] !== undefined) {
+        try { item[reviewedById] = me; } catch (eBy) { println("Notice: " + reviewedById + " not set: " + eBy.message); }
+    }
+    if (item[completedFlagId] !== undefined) {
+        try { item[completedFlagId] = 'Yes'; } catch (eComp) { println("Notice: " + completedFlagId + " not set: " + eComp.message); }
+    }
+
+    // Review completion date
+    setItemDateLogged(dateId, new Date());
+}
+
+function reopenImpactRole(reviewerId, reviewedById, completedFlagId, dateId) {
+    var me = getCurrentUserName();
+    if (!me) return;
+
+    if (!isAssignedTo(item[reviewerId], me)) return;
+
+    if (item[reviewedById] !== undefined) {
+        clearListField(item, reviewedById);
+    }
+    if (item[completedFlagId] !== undefined) {
+        clearListField(item, completedFlagId);
+    }
+
+    // Clear the review completion date
+    setItemDateLogged(dateId, null);
+}
+
+/** Find the IMPACT_REVIEW_ROWS entry for a transition suffix (e.g. "MATERIALS" -> Materials; singular accepted). */
+/** Review completion date field for a role, derived from its reviewer field (e.g. MATERIALS_REVIEWER -> MATERIALS_REVIEW_COMPLETION_DATE). */
+function reviewDateFieldId(reviewerId) {
+    return String(reviewerId).replace(/_REVIEWER$/, '_REVIEW_COMPLETION_DATE');
+}
+
+/** Set a field (date or null) and log - rather than silently skip - when the field is missing or the write fails. */
+function setItemDateLogged(fieldId, value) {
+    try {
+        if (item[fieldId] === undefined) {
+            println("Notice: date field " + fieldId + " not found on this item; not set.");
+            return;
         }
+        item[fieldId] = value;
+    } catch (e) {
+        println("Notice: could not set " + fieldId + ": " + e.message);
+    }
+}
+
+function findImpactRow(roleKey) {
+    for (var i = 0; i < IMPACT_REVIEW_ROWS.length; i++) {
+        var role = String(IMPACT_REVIEW_ROWS[i].role).toUpperCase();
+        if (role === roleKey || role === roleKey + 'S') return IMPACT_REVIEW_ROWS[i];
+    }
+    return null;
+}
+
+/**
+ * Handles COMPLETE_REVIEW_<ROLE> and REOPEN_REVIEW_<ROLE> transitions from the IMPACT_REVIEW_ROWS table.
+ * Adding a department = one new table row (plus its workflow transitions). Returns true when handled.
+ */
+function handleImpactRoleTransition() {
+    var m = /^(COMPLETE|REOPEN)_REVIEW_([A-Z0-9_]+)$/.exec(String(customTransID));
+    if (!m) return false;
+
+    var row = findImpactRow(m[2]);
+    if (!row) {
+        println("Notice: no IMPACT_REVIEW_ROWS entry for transition " + customTransID);
+        return false;
+    }
+
+    var reviewerId      = row.reviewer[0];
+    var reviewedById    = row.completed[0];
+    var completedFlagId = row.completed[1];
+    var dateId          = reviewDateFieldId(reviewerId);
+
+    if (m[1] === 'COMPLETE') completeImpactRole(reviewerId, reviewedById, completedFlagId, dateId);
+    else                     reopenImpactRole(reviewerId, reviewedById, completedFlagId, dateId);
+    return true;
+}
+
+function clearImpactReviews() {
+    for (var i = 0; i < IMPACT_REVIEW_ROWS.length; i++) {
+        var row = IMPACT_REVIEW_ROWS[i];
+        for (var c = 0; c < row.completed.length; c++) {
+            clearListField(item, row.completed[c]);
+        }
+        resetFieldSafe(reviewDateFieldId(row.reviewer[0]));
+    }
+}
+
+function approveTechnicalRole(approverId, dateId, approvedById, commentsId) {
+    var me = getCurrentUserName();
+    if (!me) return;
+
+    if (!isAssignedTo(item[approverId], me)) return;
+
+    if (item[approvedById] !== null && item[approvedById] !== undefined && toList(item[approvedById]).length > 0) {
+        return;
+    }
+
+    saveDateSafe(dateId);
+    try {
+        if (item[approvedById] !== undefined) item[approvedById] = me;
+    } catch (eBy) {
+        println("Notice: " + approvedById + " not set: " + eBy.message);
+    }
+
+    try {
+        var actions = item.workflowActions;
+        if (item[commentsId] !== undefined && actions && actions.length > 0 && actions[0].comments) {
+            item[commentsId] = actions[0].comments;
+        }
+    } catch (eC) {
+        println("Notice: " + commentsId + " not set: " + eC.message);
+    }
+
+    var eicDone = (toList(item.EIC_APPROVER).length === 0) || (toList(item.EIC_APPROVED_BY).length > 0);
+    var paDone = (toList(item.PA_APPROVER).length === 0) || (toList(item.PA_APPROVED_BY).length > 0);
+
+    if (eicDone && paDone) {
+        item.performWorkflowTransitionByCustomID("SUBMIT_FOR_IMPACT_REVIEW", "Technical review approved by all required approvers");
+    }
+}
+
+
+function clearTechnicalReviewApprovals() {
+    var fieldsToClear = [
+        "EIC_APPROVAL_DATE", "EIC_APPROVED_BY", "EIC_COMMENTS",
+        "PRODUCT_ARCHITECT_APPROVAL_DATE", "PA_APPROVAL_DATE",
+        "PRODUCT_ARCHITECT_APPROVED_BY", "PA_APPROVED_BY",
+        "PRODUCT_ARCHITECT_COMMENTS", "PA_COMMENTS"
+    ];
+    for (var i = 0; i < fieldsToClear.length; i++) {
+        clearListField(item, fieldsToClear[i]);
     }
 }
 
 /**
- * Populate CR coordinator and required approvers from the selected Change Approval Template.
- * force = true overwrites; false only fills approvers/coordinator that are still empty.
+- Populate CR coordinator and required approvers from the selected Change Approval Template.
+- force = true overwrites; false only fills approvers/coordinator that are still empty.
  */
 function syncFromTemplate(force) {
     var tmpl = item.CHANGE_TEMPLATE;
@@ -259,7 +300,7 @@ function syncFromTemplate(force) {
 
     try {
         var tmplApprField = firstDefinedField(tmpl, TEMPLATE_APPROVERS_FIELDS);
-        var crApprField   = crApproversField();
+        var crApprField = crApproversField();
         if (!tmplApprField) {
             println("Notice: template has none of " + TEMPLATE_APPROVERS_FIELDS.join(",") + ". Template fields: " + fieldIds(tmpl));
         } else if (!crApprField) {
@@ -309,12 +350,12 @@ function submitToCCB() {
     }
 
     item.REMAINING_APPROVERS = unique;
-    item.STEP = 3;
+    item.STEP = STEP_CCB;
 }
 
 /**
- * Create the Change Order and link it to this Change Request.
- * Throws on failure so the transition does not complete without a CO.
+- Create the Change Order and link it to this Change Request.
+- Throws on failure so the transition does not complete without a CO.
  */
 function initCO() {
     println("--- START initCO ---");
@@ -329,7 +370,7 @@ function initCO() {
     var defaultRelease = new Date();
     defaultRelease.setDate(today.getDate() + DEFAULT_CO_WINDOW_DAYS);
 
-    var startDate   = item.TARGET_START_DATE   || today;
+    var startDate = item.TARGET_START_DATE || today;
     var releaseDate = item.TARGET_RELEASE_DATE || defaultRelease;
 
     // 2. Create the CO (createItem takes the workspace only; field values are set afterwards).
@@ -354,9 +395,9 @@ function initCO() {
     // 2b. Set the template: try the item itself, then its descriptor, then its dmsID.
     var templateSet = false;
     var variants = [
-        { name: "item",       val: tmpl },
+        { name: "item", val: tmpl },
         { name: "descriptor", val: tmpl.descriptor },
-        { name: "dmsID",      val: idOf(tmpl) }
+        { name: "dmsID", val: idOf(tmpl) }
     ];
     for (var v = 0; v < variants.length && !templateSet; v++) {
         if (variants[v].val === null || variants[v].val === undefined) continue;
@@ -372,8 +413,8 @@ function initCO() {
         throw new Error("Change Order could not be created: its Change Template could not be set. See the script log.");
     }
 
-    try { elemCO.TARGET_START_DATE   = startDate;   } catch (eStart) { println("Notice: TARGET_START_DATE not set: " + eStart.message); }
-    try { elemCO.TARGET_RELEASE_DATE = releaseDate; } catch (eRel)   { println("Notice: TARGET_RELEASE_DATE not set: " + eRel.message); }
+    try { elemCO.TARGET_START_DATE = startDate; } catch (eStart) { println("Notice: TARGET_START_DATE not set: " + eStart.message); }
+    try { elemCO.TARGET_RELEASE_DATE = releaseDate; } catch (eRel) { println("Notice: TARGET_RELEASE_DATE not set: " + eRel.message); }
 
     println("Change Order created: " + describe(elemCO));
 
@@ -486,9 +527,9 @@ function returnFromCO() {
 // ---------------------------------------------------------------------------
 
 /**
- * Clear an item-link field. Link fields only accept an item, a DMS ID or a descriptor,
- * so assigning [] throws "Can only set Parts from Parts, DMS IDs, or Descriptors".
- * Multi-select links are emptied entry by entry; single links are set to null.
+- Clear an item-link field. Link fields only accept an item, a DMS ID or a descriptor,
+- so assigning [] throws "Can only set Parts from Parts, DMS IDs, or Descriptors".
+- Multi-select links are emptied entry by entry; single links are set to null.
  */
 function clearLinkField(target, fieldId) {
     try {
@@ -506,8 +547,8 @@ function clearLinkField(target, fieldId) {
 }
 
 /**
- * Clear a list field (e.g. user pick lists). Tries the plain [] assignment first and
- * falls back to clearLinkField() if the field turns out to be an item link.
+- Clear a list field (e.g. user pick lists). Tries the plain [] assignment first and
+- falls back to clearLinkField() if the field turns out to be an item link.
  */
 function clearListField(target, fieldId) {
     try {
@@ -529,21 +570,33 @@ function callIfDefined(fnName, args) {
     }
 }
 
-/** Current user as "Last, First" (the format used by the approver fields). */
+/** Current user as "Last, First" (the format used by the approver fields). Resolved once per run. */
+var currentUserNameCache = null;
+var currentUserNameResolved = false;
 function getCurrentUserName() {
+    if (currentUserNameResolved) return currentUserNameCache;
     try {
-        if (typeof getUserName === 'function') return getUserName();
         var usr = Security.loadUser(userID);
-        return usr.lastName + ", " + usr.firstName;
+        currentUserNameCache = usr.lastName + ", " + usr.firstName;
     } catch (e) {
-        println("Notice: could not resolve current user: " + e.message);
-        return null;
+        currentUserNameCache = null;
     }
+    currentUserNameResolved = true;
+    return currentUserNameCache;
 }
 
 function sameUser(fieldValue, name) {
     if (fieldValue === null || fieldValue === undefined) return false;
     return String(fieldValue) === String(name);
+}
+
+/** True when the current user (Last, First) is one of the values in a user / user-list field. */
+function isAssignedTo(fieldValue, name) {
+    var assigned = toList(fieldValue);
+    for (var u = 0; u < assigned.length; u++) {
+        if (sameUser(assigned[u], name)) return true;
+    }
+    return false;
 }
 
 /** Normalize a field value (null, scalar, array or Fusion collection) to a plain array. */
@@ -576,12 +629,12 @@ function describe(obj) {
 }
 
 /**
- * Add a reference to a link field without overwriting existing entries.
- * Tries, in order: collection.add(), assigning the item, assigning an array of items.
+- Add a reference to a link field without overwriting existing entries.
+- Tries, in order: collection.add(), assigning the item, assigning an array of items.
  */
 function linkReference(target, fieldId, ref) {
     var field = null;
-    try { field = target[fieldId]; } catch (eRead) {}
+    try { field = target[fieldId]; } catch (eRead) { }
 
     // Already linked?
     var existing = toList(field);
@@ -636,8 +689,8 @@ function saveApprovalSafe(approvedByField, remainingField) {
 
 
 /**
- * Fills Cancellation Details when the Change Management Library is not imported or did not fill them.
- * Only empty fields are written. Everything is guarded and logged so a problem never blocks the cancel.
+- Fills Cancellation Details when the Change Management Library is not imported or did not fill them.
+- Only empty fields are written. Everything is guarded and logged so a problem never blocks the cancel.
  */
 function saveCancellationFallback() {
     // Cancelled By: the user performing the transition ("Last, First", same format as COORDINATOR)
@@ -680,11 +733,11 @@ function saveCancellationFallback() {
 }
 
 function saveDateSafe(fieldID) {
-    try { if (item[fieldID] !== undefined) item[fieldID] = new Date(); } catch (e) {}
+    try { if (item[fieldID] !== undefined) item[fieldID] = new Date(); } catch (e) { }
 }
 
 function setKPISafe(fieldID, value) {
-    try { if (item[fieldID] !== undefined && item[fieldID] !== value) item[fieldID] = value; } catch (e) {}
+    try { if (item[fieldID] !== undefined && item[fieldID] !== value) item[fieldID] = value; } catch (e) { }
 }
 
 function setKPIProblemReportSafe() {
@@ -693,7 +746,7 @@ function setKPIProblemReportSafe() {
             var v = (item.PROBLEM_REPORT === null || item.PROBLEM_REPORT === undefined) ? "No" : "Yes";
             if (item.BASED_ON_PROBLEM_REPORT !== v) item.BASED_ON_PROBLEM_REPORT = v;
         }
-    } catch (e) {}
+    } catch (e) { }
 }
 
 function setKPIRoundCountSafe(roundType) {
@@ -701,9 +754,167 @@ function setKPIRoundCountSafe(roundType) {
         if (roundType === 'CCB' && item.CCB_REVIEW_ROUNDS !== undefined) {
             item.CCB_REVIEW_ROUNDS = (item.CCB_REVIEW_ROUNDS || 0) + 1;
         }
-    } catch (e) {}
+    } catch (e) { }
 }
 
 function resetFieldSafe(fieldID) {
-    try { if (item[fieldID] !== undefined) item[fieldID] = null; } catch (e) {}
+    try { if (item[fieldID] !== undefined) item[fieldID] = null; } catch (e) { }
+}
+
+
+// ---------------------------------------------------------------------------
+// Transition handling (runs last so every var / function above is initialised)
+// ---------------------------------------------------------------------------
+try {
+    switch (customTransID) {
+
+        case 'START':
+            reset();
+            assignCoordinatorSafe();
+            item.STEP = STEP_NEW;
+            break;
+
+        case 'CANCEL_1':
+        case 'CANCEL_2':
+        case 'CANCEL_3':
+            callIfDefined('saveCancellationDetails');
+            saveCancellationFallback();          // <-- NEW: fills Cancellation Details if the library did not
+            callIfDefined('cancelChangeTasks');
+            if (!item.CANCELLATION_DATE) saveDateSafe("CANCELLATION_DATE");
+            item.RESULT = "Cancelled";
+            item.STEP = STEP_CANCELLED;
+            break;
+
+        case 'TECHNICAL_REVIEW_RETURN':
+        case 'RETURN_FROM_REVIEW':      // Review & Impact Analysis / Technical Review -> Create
+            clearTechnicalReviewApprovals();
+            clearImpactReviews();
+            item.STEP = STEP_NEW;
+            break;
+
+        case 'SHELVE':                  // Review & Impact Analysis -> Shelved
+            item.STEP = STEP_SHELVED;
+            break;
+
+        case 'REEVALUATE':              // Shelved -> Review & Impact Analysis
+            item.STEP = STEP_REVIEW;
+            item.RESULT = null;
+            break;
+
+        case 'UPDATE_AFFECTED_ITEMS_1':
+        case 'UPDATE_AFFECTED_ITEMS_2':
+            callIfDefined('updateStockSuppliesOrders');
+            break;
+
+        case 'EIC_APPROVE':
+            approveTechnicalRole("EIC_APPROVER", "EIC_APPROVAL_DATE", "EIC_APPROVED_BY", "EIC_COMMENTS");
+            break;
+
+        case 'PA_APPROVE':
+            approveTechnicalRole("PA_APPROVER", "PA_APPROVAL_DATE", "PA_APPROVED_BY", "PA_COMMENTS");
+            break;
+
+        case 'SUBMIT_FOR_IMPACT_REVIEW':
+        case 'SUBMIT_FOR_REVIEW':
+            syncFromTemplate(true);
+            assignCoordinatorSafe();
+            saveDateSafe("SUBMITTAL_DATE");
+            setKPIProblemReportSafe();
+            callIfDefined('copyTaskTemplate', ["Change Request"]);
+            callIfDefined('setAffectedItems');
+            item.STEP = STEP_REVIEW;
+            break;
+
+        case 'SUBMIT_TECHNICAL_REVIEW':
+            item.STEP = STEP_TECH;
+            break;
+
+        case 'CR_COMPLETED':               // Complete CR (No CO)
+            saveDateSafe("COMPLETION_DATE");
+            item.STEP = STEP_CR_COMPLETED;
+            break;
+
+        case 'CCREATE_REJECT':             // Create -> Rejected
+        case 'TR_REJECT':                  // Technical Review -> Rejected
+        case 'REJECT_FROM_CCB':            // CCB Review -> Rejected
+        case 'REJECT_REQUEST':
+            saveDateSafe("REJECTION_DATE");
+            item.RESULT = "Rejected";
+            break;
+
+        case 'INITIATE_TASKS':
+        case 'UPDATE_TASKS':
+            callIfDefined('initiateChangeTasks', ["CHANGE_REQUEST"]);
+            break;
+
+        case 'INITIATE_CO_SKIP_CCB':
+            saveDateSafe("APPROVAL_DATE");
+            setKPISafe("CCB_REVIEW_SKIPPED", "Yes");
+            item.RESULT = "Approved";
+            initCO();
+            item.STEP = STEP_CO;
+            break;
+
+        case 'SUBMIT_TO_CCB':
+            submitToCCB();
+            break;
+
+        case 'APPROVE':
+            saveApprovalSafe("APPROVED_BY", "REMAINING_APPROVERS");
+            if (toList(item.REMAINING_APPROVERS).length === 0) {
+                saveDateSafe("APPROVAL_DATE");
+                try {
+                    item.RESULT = "Approved";
+                    println("APPROVE: RESULT is now '" + item.RESULT + "'");
+                } catch (eResult) {
+                    println("Warning: could not set RESULT to 'Approved': " + eResult.message);
+                }
+            }
+            break;
+
+        // Coordinator-initiated CO creation after CCB approval
+        case 'INITIATE_CO':
+        case 'FINAL_APPROVAL':
+            if (REQUIRE_APPROVAL_FOR_CO) {
+                // Approval is judged from the approver lists (the real record), not from RESULT.
+                var remainingNow = toList(item.REMAINING_APPROVERS).length;
+                var approvedNow = toList(item.APPROVED_BY).length;
+                if (remainingNow > 0 || approvedNow === 0 || item.RESULT === "Rejected" || item.RESULT === "Cancelled") {
+                    throw new Error("Change Order cannot be initiated: the CCB approval is not complete (approved by: "
+                        + approvedNow + ", approvers remaining: " + remainingNow + ", result: " + item.RESULT + ").");
+                }
+            }
+            initCO();
+            item.STEP = STEP_CO;
+            break;
+
+        case 'REJECT_RETURN':
+            clearListField(item, "APPROVED_BY");
+            clearListField(item, "REMAINING_APPROVERS");
+            item.STEP = STEP_REVIEW;
+            break;
+
+        case 'CO_COMPLETED':
+            saveDateSafe("COMPLETION_DATE");
+            if (item.PROBLEM_REPORT !== null && item.PROBLEM_REPORT !== undefined) {
+                callIfDefined('transitionPrecedingProcess',
+                    ["PROBLEM_REPORT", "CR In Progress", "CR_COMPLETED", "Change Request completed"]);
+            }
+            item.STEP = STEP_CO_COMPLETED;
+            break;
+
+        case 'RETURN_TO_CR_REVIEW':
+            returnFromCO();
+            item.STEP = STEP_REVIEW;
+            break;
+
+        default:
+            // COMPLETE_REVIEW_<ROLE> / REOPEN_REVIEW_<ROLE> are table-driven (IMPACT_REVIEW_ROWS)
+            handleImpactRoleTransition();
+            break;
+    }
+} catch (eTrans) {
+    println("ERROR in transition '" + customTransID + "': " + (eTrans && eTrans.message ? eTrans.message : eTrans)
+        + (eTrans && eTrans.lineNumber ? " (line " + eTrans.lineNumber + ")" : ""));
+    throw eTrans;
 }
